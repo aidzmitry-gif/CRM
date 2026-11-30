@@ -11,20 +11,47 @@ transfer`` от коннектора ``integrations``): склеивает со�
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from pydantic import ValidationError
+from sqlalchemy import and_, or_, select
 
-from core.domain.models import Contact, Counterparty, SyncLink
+from config.settings import get_settings
+from core.domain.installation import PlatformInstallation
+from core.domain.models import AuditLog, Contact, Counterparty, SyncLink
+from core.services.auth import has_permission
 from core.services.crm_owners import resolve_crm_owner
+from modules.accounting.models import Organization
+from modules.accounting.routes import organization_role, subject
 from modules.hr.models import Employee
 from modules.integrations.telephony import normalize_e164
-from modules.sales.models import CallLog, CrmClient, CrmClientContact, Deal
-from modules.sales.stages import TERMINAL_STAGES
+from modules.sales.access import get_deal_access_for_user, visible_call_or_404
+from modules.sales.accounting_ownership import DealOwnership
+from modules.sales.catalog_price_access import (
+    CatalogPriceAuthorizationError,
+    _current_sales_identity,
+)
+from modules.sales.models import (
+    CallCommentReceipt,
+    CallLog,
+    CrmClient,
+    CrmClientContact,
+    Deal,
+    Stage,
+)
+from modules.sales.schemas import (
+    CallCommentCommand,
+    CallCommentContextOut,
+    CallCommentReceiptOut,
+    CallCommentSnapshot,
+)
+from modules.sales.stages import canonical_stages
 
 logger = logging.getLogger("aios.sales.calls")
 
@@ -133,10 +160,15 @@ async def resolve_owner(session, phone_e164: str | None) -> dict:
             party = await session.get(Counterparty, client.counterparty_id)
             if party is None or not party.is_active or party.merged_into_id is not None:
                 return
+        canonical_terminal = [stage["code"] for stage in canonical_stages() if stage["kind"] in {"won", "lost"}]
         deals = (await session.execute(
-            select(Deal).where(
+            select(Deal).outerjoin(Stage, (Stage.funnel == Deal.funnel) & (Stage.code == Deal.stage)).where(
                 Deal.crm_client_id == client.id,
-                Deal.stage.notin_(TERMINAL_STAGES),
+                or_(Deal.closed_date.is_(None), Deal.closed_date == ""),
+                or_(
+                    and_(Stage.is_active, Stage.kind.in_(("normal", "cond_lost"))),
+                    and_(Stage.id.is_(None), Deal.stage.notin_(canonical_terminal)),
+                ),
             )
         )).scalars().all()
         if legacy_contact is not None:
@@ -254,7 +286,8 @@ async def record_event(session, payload: dict, event_type: str) -> tuple[CallLog
     to_ext = _extension(payload.get("to_ext"))
 
     call = (
-        await session.execute(select(CallLog).where(CallLog.call_id == call_id))
+        await session.execute(select(CallLog).where(CallLog.call_id == call_id)
+            .with_for_update().execution_options(populate_existing=True))
     ).scalars().first()
     created = False
     if call is None:
@@ -313,6 +346,132 @@ async def record_event(session, payload: dict, event_type: str) -> tuple[CallLog
         call.comment = f"{call.comment}; {note}" if call.comment else note
 
     return call, created
+
+
+def comment_hash(call_id: int, command: CallCommentCommand) -> str:
+    body = {"call_id": call_id, "comment_command": command.model_dump(mode="json")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def comment_snapshot(call) -> CallCommentSnapshot:
+    return CallCommentSnapshot(call_id=call.id, revision=call.comment_revision, comment=call.comment)
+
+
+def comment_receipt_out(row) -> CallCommentReceiptOut:
+    try:
+        command = CallCommentCommand.model_validate(row.original_request)
+        before = CallCommentSnapshot.model_validate(row.before_snapshot)
+        after = CallCommentSnapshot.model_validate(row.after_snapshot)
+        if (command.request_key != row.request_key or command.organization_id != row.organization_id
+                or command.installation_revision != row.installation_revision
+                or command.expected_principal != row.actor or row.actor != f"app_user:{row.actor_user_id}"
+                or comment_hash(row.call_log_id, command) != row.request_hash
+                or before.call_id != row.call_log_id or after.call_id != row.call_log_id
+                or before.revision != command.expected_revision or after.comment != command.comment
+                or after.revision != before.revision + int(before.comment != after.comment)):
+            raise ValueError("Receipt facts do not match")
+        return CallCommentReceiptOut(call_id=row.call_log_id, organization_id=row.organization_id,
+            installation_revision=row.installation_revision, request_key=row.request_key, request_hash=row.request_hash,
+            actor=row.actor, created_at=row.created_at, original_request=command, before=before, after=after)
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise HTTPException(409, "История заметки требует сверки") from exc
+
+
+async def _lock_comment_context(session, core, user, initial_access, call_id, org_id, revision, *, write):
+    if not session.is_active or session.new or session.dirty or session.deleted:
+        raise HTTPException(409, "Заметка требует чистой транзакции")
+    with session.no_autoflush:
+        await visible_call_or_404(session, call_id, initial_access)
+        await organization_role(session, org_id, subject(user))
+        organization = await session.get(Organization, org_id, populate_existing=True)
+        call = await session.scalar(select(CallLog).where(CallLog.id == call_id)
+            .with_for_update(read=not write).execution_options(populate_existing=True))
+        if call is None:
+            raise HTTPException(404, "Звонок не найден")
+        deal = None
+        if call.deal_id is not None:
+            deal = await session.scalar(select(Deal).where(Deal.id == call.deal_id)
+                .with_for_update(read=not write).execution_options(populate_existing=True))
+            if deal is None:
+                raise HTTPException(409, "Связь звонка требует сверки")
+        try:
+            actor, effective = await _current_sales_identity(session, user,
+                auth_mode=get_settings().auth_mode, user_lock="share")
+        except CatalogPriceAuthorizationError as exc:
+            raise HTTPException(403, "Требуется действующая учётная запись CRM") from exc
+        if not has_permission(core, effective, "sales.deal.write" if write else "sales.deal.read"):
+            raise HTTPException(403, "Нет текущего права на операцию со звонком")
+        access = await get_deal_access_for_user(session, effective)
+        if access.own_only and (deal.owner_id if deal else call.owner_id) != access.employee_id:
+            raise HTTPException(404, "Звонок не найден")
+        await organization_role(session, org_id, subject(effective))
+        if deal is not None:
+            ownership = await session.get(DealOwnership, deal.id, populate_existing=True)
+            if ownership is not None and ownership.organization_id != org_id:
+                raise HTTPException(409, "Связанная сделка закреплена за другим юрлицом")
+        installation = await session.scalar(select(PlatformInstallation).where(PlatformInstallation.id == 1)
+            .with_for_update(read=True).execution_options(populate_existing=True))
+        if (organization is None or installation is None or installation.organization_id != org_id
+                or installation.revision != revision or installation.organization_unp != organization.unp):
+            raise HTTPException(409, "Организация изменилась. Обновите контекст звонка")
+        if actor.employee_id is not None:
+            employee = await session.scalar(select(Employee).where(Employee.id == actor.employee_id)
+                .with_for_update(read=True).execution_options(populate_existing=True))
+            if employee is None or employee.status != "active":
+                raise HTTPException(403, "Сотрудник CRM не активен")
+        return call, actor
+
+
+async def read_comment_context(session, core, user, access, *, call_id, organization_id,
+                               installation_revision, request_key=None):
+    call, actor = await _lock_comment_context(session, core, user, access, call_id,
+        organization_id, installation_revision, write=False)
+    receipt = None
+    if request_key is not None:
+        # Scope the lookup itself; a foreign UUID never reveals another note.
+        receipt = await session.scalar(select(CallCommentReceipt).where(
+            CallCommentReceipt.call_log_id == call_id, CallCommentReceipt.organization_id == organization_id,
+            CallCommentReceipt.request_key == request_key).execution_options(populate_existing=True))
+    return CallCommentContextOut(current_principal=f"app_user:{actor.id}", organization_id=organization_id,
+        installation_revision=installation_revision, current=comment_snapshot(call),
+        receipt=comment_receipt_out(receipt) if receipt else None)
+
+
+async def save_comment_command(session, core, user, access, *, call_id, command: CallCommentCommand):
+    call, actor = await _lock_comment_context(session, core, user, access, call_id,
+        command.organization_id, command.installation_revision, write=True)
+    if command.expected_principal != f"app_user:{actor.id}":
+        raise HTTPException(409, "Учётная запись изменилась. Исходная заметка требует сверки")
+    digest = comment_hash(call_id, command)
+    receipt = await session.scalar(select(CallCommentReceipt).where(CallCommentReceipt.request_key == command.request_key)
+        .execution_options(populate_existing=True))
+    if receipt is not None:
+        if receipt.call_log_id != call_id or receipt.request_hash != digest:
+            raise HTTPException(409, "Ключ заметки уже использован другой командой")
+        return comment_receipt_out(receipt)
+    # PostgreSQL's trigger is the authority for every writer, including legacy and SQL.
+    if session.get_bind().dialect.name != "postgresql":
+        raise HTTPException(503, "Строгая запись заметки требует PostgreSQL")
+    if call.comment_revision != command.expected_revision:
+        raise HTTPException(409, "Заметка изменилась. Сначала выполните сверку")
+    before = comment_snapshot(call)
+    call.comment = command.comment
+    await session.flush()
+    await session.refresh(call, attribute_names=["comment", "comment_revision"])
+    after = comment_snapshot(call)
+    if after.revision != before.revision + int(before.comment != after.comment):
+        raise HTTPException(409, "Счётчик заметки требует сверки")
+    receipt = CallCommentReceipt(call_log_id=call.id, organization_id=command.organization_id,
+        installation_revision=command.installation_revision, actor_user_id=actor.id, actor=f"app_user:{actor.id}",
+        request_key=command.request_key, request_hash=digest, original_request=command.model_dump(mode="json"),
+        before_snapshot=before.model_dump(mode="json"), after_snapshot=after.model_dump(mode="json"))
+    session.add(receipt)
+    session.add(AuditLog(actor=receipt.actor, action="sales.call.comment_changed", entity_ref=f"call:{call.id}",
+        detail={"request_key": command.request_key, "request_hash": digest, "organization_id": command.organization_id,
+                "installation_revision": command.installation_revision,
+                "before": before.model_dump(mode="json"), "after": after.model_dump(mode="json")}))
+    await session.flush()
+    return comment_receipt_out(receipt)
 
 
 # --- Обработчики событий шины (ctx = сессия relay + сервисы) -----------------------

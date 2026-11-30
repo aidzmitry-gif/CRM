@@ -17,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     func,
+    or_,
     select,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -27,7 +28,7 @@ from core.services.auth import get_current_user
 from core.services.logistics import snapshot_hash, snapshot_value
 from core.services.wms import EvidenceReference, VerifiedNoShipment, no_shipment_review_digest
 from modules.sales.access import get_deal_access_for_user, scope_deals
-from modules.sales.accounting_ownership import DealOwnership, context, immutable
+from modules.sales.accounting_ownership import DealOwnership, immutable, invoice_review_context
 from modules.sales.invoice_money_basis import evaluate_invoice_money_basis
 from modules.sales.invoice_reconciliation import coverage, require_current, review_blockers
 from modules.sales.models import Deal, DealDocument
@@ -80,6 +81,32 @@ event.listen(SalesFulfillmentReview, "before_delete", immutable)
 router = APIRouter(tags=["Аннулирование счетов"])
 
 
+@router.get("/organizations/{org_id}/deals/{deal_id}/invoices/{document_id}/cancellation-context")
+async def cancellation_context(org_id: int, deal_id: int, document_id: int,
+                               ctx=Depends(invoice_review_context), user=Depends(get_current_user)):
+    """Resolve the one invoice from the handoff link without granting general CRM access."""
+    session, _ = ctx
+    access = await get_deal_access_for_user(session, user)
+    invoice = (await session.execute(scope_deals(
+        select(DealDocument.version, DealDocument.content_sha256, DealDocument.status).join(Deal).join(
+            DealOwnership, DealOwnership.deal_id == Deal.id,
+        ).where(
+            DealOwnership.organization_id == org_id, Deal.id == deal_id, DealDocument.id == document_id,
+            DealDocument.kind == "invoice", DealDocument.issued_at.is_not(None),
+            DealDocument.original_html.is_not(None),
+            DealDocument.status.in_(("issued", "posted", "paid", "cancelled")),
+            or_(DealDocument.status == "cancelled", DealDocument.superseded_by_id.is_(None)),
+        ), access,
+    ))).one_or_none()
+    if invoice is None or not invoice.content_sha256:
+        raise HTTPException(404, "Issued invoice not found")
+    return {
+        "organization_id": org_id, "deal_id": deal_id, "document_id": document_id,
+        "expected_version": invoice.version, "expected_content_sha256": invoice.content_sha256,
+        "cancelled": invoice.status == "cancelled",
+    }
+
+
 def service(services, name, method):
     result = getattr(services, name, None)
     if not callable(getattr(result, method, None)):
@@ -109,6 +136,12 @@ async def collect_cancellation_basis(session, services, org_id, document_id, ide
         raise HTTPException(404, "Invoice not found")
     if doc.status == "cancelled" or doc.superseded_by_id is not None:
         raise HTTPException(409, "Invoice is already terminal")
+    invoice_lines = (doc.snapshot_json or {}).get("lines", [])
+    if any(isinstance(row, dict) and row.get("line_kind") == "service" for row in invoice_lines):
+        from modules.sales.service_performances import completion_exists
+
+        if await completion_exists(session, org_id, document_id):
+            raise HTTPException(409, "По счёту уже проведён акт оказания услуг. Сначала исправьте акт")
     facts = await source.invoice_shipping_source(session, **exact, operation="cancellation")
     money = await evaluate_invoice_money_basis(session, org_id, user, doc, accounting)
     start, through = coverage(doc, money)
@@ -209,7 +242,7 @@ def review_output(row):
 
 
 @router.post("/organizations/{org_id}/invoices/{document_id}/fulfillment-review", status_code=201)
-async def confirm_review(org_id: int, document_id: int, data: FulfillmentReviewInput, ctx=Depends(context),
+async def confirm_review(org_id: int, document_id: int, data: FulfillmentReviewInput, ctx=Depends(invoice_review_context),
                          core=Depends(get_core), user=Depends(get_current_user)):
     session, actor = ctx
     access = await get_deal_access_for_user(session, user)
@@ -245,7 +278,7 @@ async def confirm_review(org_id: int, document_id: int, data: FulfillmentReviewI
 
 
 @router.post("/organizations/{org_id}/invoices/{document_id}/cancellation/preview")
-async def preview(org_id: int, document_id: int, data: CancellationIdentity, ctx=Depends(context),
+async def preview(org_id: int, document_id: int, data: CancellationIdentity, ctx=Depends(invoice_review_context),
                   core=Depends(get_core), user=Depends(get_current_user)):
     result, _ = await collect_cancellation_basis(ctx[0], core.services, org_id, document_id, data, user)
     return result
@@ -428,7 +461,7 @@ def cancellation_output(row):
 
 
 @router.post("/organizations/{org_id}/invoices/{document_id}/cancel", status_code=201)
-async def cancel(org_id: int, document_id: int, data: CancellationInput, ctx=Depends(context),
+async def cancel(org_id: int, document_id: int, data: CancellationInput, ctx=Depends(invoice_review_context),
                  core=Depends(get_core), user=Depends(get_current_user)):
     session, actor = ctx
     if not data.acknowledge_invoice_invalidation:
@@ -568,7 +601,7 @@ def orm_no_stock_cancellation(connection, doc, row):
     validate_accounting_classification(basis)
     source = {"organization_id": row.organization_id, "document_id": doc.id,
               "version": doc.version, "content_sha256": doc.content_sha256, "issuance_receipt": anchor,
-              "reserve_mode": "on_order", "reserve_status": "unreserved", "reservation_digest": None,
+              "reserve_mode": doc.reserve_mode, "reserve_status": "unreserved", "reservation_digest": None,
               "allocations": [], "operation": "cancellation", "fulfillment_allowed": False}
     observed = unreserved_snapshot(connection, row.organization_id, source)
     snapshot = observed["snapshot"]

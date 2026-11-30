@@ -10,10 +10,16 @@ import logging
 
 from core.runtime.contract import ModuleContract, Widget
 from core.runtime.core import Core
+from core.services.logistics import DELIVERY_QUANTITIES_RECORDED, PICKUP_RECEIPT_RECORDED
 from modules.sales import (
     accounting_ownership,
+    catalog_price_routes,
     client_document_register,
+    crm_config_access_routes,
+    customer_services,
     deal_loss,
+    deal_receiving,
+    document_branding,
     document_register,
     document_registry,
     invoice_cancellation,
@@ -24,7 +30,10 @@ from modules.sales import (
     mail_routes,
     mail_routing,
     routes,
+    service_performances,
+    staff_chats,
     telegram,
+    tender_submission,
 )
 from modules.sales.calls import (
     on_call_answered,
@@ -36,9 +45,11 @@ from modules.sales.crm_client_lookup import SalesCrmClientLookup
 from modules.sales.events import (
     on_deal_created,
     on_deal_won_handoff,
+    on_delivery_quantities_recorded,
     on_incoming_message_ai,
     on_lead_converted,
     on_payment_paid,
+    on_pickup_receipt_recorded,
     on_plan_approved,
     on_procurement_received,
     on_shipment_delivered,
@@ -67,14 +78,22 @@ class SalesModule(ModuleContract):
 
         core.services.shipping_producer.register("order", SalesShippingProducer(core))
         core.include_router(routes.router, prefix=self.api_prefix)
+        core.include_router(catalog_price_routes.router, prefix=self.api_prefix)
+        core.include_router(customer_services.router, prefix=self.api_prefix)
         core.include_router(deal_loss.router, prefix=self.api_prefix)
+        core.include_router(tender_submission.router, prefix=self.api_prefix)
         core.include_router(document_register.router, prefix=self.api_prefix)
+        core.include_router(document_branding.router, prefix=self.api_prefix)
+        core.include_router(staff_chats.router, prefix=self.api_prefix)
         core.include_router(document_registry.router, prefix=self.api_prefix)
         core.include_router(client_document_register.router, prefix=self.api_prefix)
+        core.include_router(crm_config_access_routes.router, prefix=self.api_prefix)
+        core.include_router(deal_receiving.router, prefix=self.api_prefix)
         core.include_router(accounting_ownership.router, prefix=self.api_prefix)
         core.include_router(invoice_settlements.router, prefix=self.api_prefix)
         core.include_router(invoice_reconciliation.router, prefix=self.api_prefix)
         core.include_router(invoice_cancellation.router, prefix=self.api_prefix)
+        core.include_router(service_performances.router, prefix=self.api_prefix)
         core.include_router(invoice_notification_routes.router, prefix=self.api_prefix)
         core.include_router(mail_routes.router, prefix=self.api_prefix)
         core.include_router(mail_routing.router, prefix=self.api_prefix)
@@ -94,7 +113,9 @@ class SalesModule(ModuleContract):
         # обратные межмодульные связи, замыкающие циклы (§2.5)
         core.subscribe("leads.lead.converted", on_lead_converted)  # лид → сделка (репо лидов)
         core.subscribe("finance.payment.paid", on_payment_paid)  # оплата → документ оплачен
-        core.subscribe("logistics.shipment.delivered", on_shipment_delivered)  # доставка → won
+        core.subscribe("logistics.shipment.delivered", on_shipment_delivered)
+        core.subscribe(DELIVERY_QUANTITIES_RECORDED, on_delivery_quantities_recorded)
+        core.subscribe(PICKUP_RECEIPT_RECORDED, on_pickup_receipt_recorded)
         # S3-3: поставка пришла → сигнал продавцу на сделках с этим SKU (sales.supply.arrived)
         core.subscribe("procurement.received", on_procurement_received)
         # S3-5: согласованный план РОП → цель скорборда (KpiTarget), не из сида

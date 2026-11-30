@@ -26,10 +26,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from core.db.base import Base
 from core.domain.models import Counterparty
 from core.runtime.deps import get_core, get_session
-from core.services.auth import require_permission
+from core.services.auth import get_current_user, require_permission
+from modules.sales import invoice_owner_context as owner_v2
 from modules.sales.access import get_deal_access, scope_deals
 from modules.sales.accounting_ownership import DealOwnership
+from modules.sales.catalog_price_routes import PrivateNoStoreRoute
 from modules.sales.models import Deal, DealDocument
+from modules.sales.schemas import ClientBindingClaimV2In, ClientBindingPreviewV2In
 
 
 class DealClientBinding(Base):
@@ -124,6 +127,9 @@ async def preview_snapshot(session, org_id, deal, client_id):
     if deal.counterparty_id is not None and deal.counterparty_id != client_id:
         raise HTTPException(409, "Selected CRM party differs from the client binding")
     cp = await exact_client(session, client_id, for_claim=True)
+    from modules.sales.party_identity import validate_crm_document_buyer
+
+    await validate_crm_document_buyer(session, deal, cp)
     rows = (await session.scalars(select(DealDocument).where(DealDocument.deal_id == deal.id)
                                  .order_by(DealDocument.id).with_for_update()
                                  .execution_options(populate_existing=True))).all()
@@ -243,6 +249,7 @@ async def list_client_document_register(
     limit: int = Query(default=50, ge=1, le=100),
     kind: Literal["invoice", "contract", "order"] | None = None,
     ctx=Depends(client_context, scope="function"), core=Depends(get_core),
+    user=Depends(get_current_user),
 ):
     from modules.sales.document_register import validate_links
 
@@ -257,7 +264,7 @@ async def list_client_document_register(
         await validate_links(session, row.deal_id, [row])
     from modules.sales.shipment_register import project
 
-    shipments = await project(core, session, org_id, [row.id for row, _ in page if row.kind == "invoice"])
+    shipments = await project(core, session, org_id, [row.id for row, _ in page if row.kind == "invoice"], user)
     return {"organization_id": org_id, "counterparty_id": counterparty_id,
             "client_current": identity(cp), "identity_policy": "exact_binding_no_merge_follow",
             "coverage": {"sales_documents": "confirmed_bindings_only",
@@ -300,3 +307,83 @@ async def get_client_document_register_original(
     # Reuse A's exact deal/org original integrity checks without a redirect or
     # any second HTTP request. Client membership is checked on every read.
     return await get_deal_document_register_original(org_id, row.deal_id, doc_id, ctx[0])
+
+
+async def _lock_binding_v2(session, core, user, org_id, deal_id, context):
+    await owner_v2.require_transaction(session)
+    if context.organization_id != org_id:
+        raise HTTPException(422, "Client binding context must match the route organization")
+    return await owner_v2.lock_owner_context(
+        session, core, user, deal_id, context, permission="sales.deal.read", chief=True,
+    )
+
+
+async def preview_deal_client_binding_v2(
+    org_id: int, deal_id: int, data: ClientBindingPreviewV2In,
+    session=Depends(get_session), core=Depends(get_core),
+    user=Depends(require_permission("sales.deal.read")),
+):
+    try:
+        with session.no_autoflush:
+            locked = await _lock_binding_v2(session, core, user, org_id, deal_id, data.context)
+            existing = await session.get(DealClientBinding, deal_id, populate_existing=True)
+            if existing is not None:
+                if existing.counterparty_id != data.counterparty_id or existing.organization_id != org_id:
+                    raise HTTPException(409, "Deal client is already confirmed; rebinding requires a separate protocol")
+                result = {"assigned": True, "snapshot": existing.snapshot, "binding": binding_out(existing)}
+            else:
+                result = {"assigned": False,
+                          "snapshot": await preview_snapshot(session, org_id, locked.deal, data.counterparty_id),
+                          "binding": None}
+            return owner_v2.private_response(data.context, {"result": result})
+    finally:
+        await session.rollback()
+
+
+async def claim_deal_client_binding_v2(
+    org_id: int, deal_id: int, data: ClientBindingClaimV2In,
+    session=Depends(get_session), core=Depends(get_core),
+    user=Depends(require_permission("sales.deal.read")),
+):
+    try:
+        with session.no_autoflush:
+            locked = await _lock_binding_v2(session, core, user, org_id, deal_id, data.context)
+            existing = await session.get(DealClientBinding, deal_id, populate_existing=True)
+            replayed = existing is not None
+            if existing is not None:
+                if (existing.organization_id != org_id or existing.counterparty_id != data.counterparty_id
+                        or existing.snapshot != data.expected_snapshot or existing.evidence != data.evidence):
+                    raise HTTPException(409, "Deal client already confirmed with different facts")
+                row = existing
+            else:
+                current = await preview_snapshot(session, org_id, locked.deal, data.counterparty_id)
+                if current != data.expected_snapshot:
+                    raise HTTPException(409, "Client, deal or documents changed; preview again")
+                row = DealClientBinding(deal_id=deal_id, organization_id=org_id,
+                                       counterparty_id=data.counterparty_id, snapshot=current,
+                                       evidence=data.evidence, actor=locked.actor)
+                session.add(row)
+                await session.flush()
+                await session.refresh(row, attribute_names=["created_at"])
+            rendered = owner_v2.private_response(data.context, {"result": binding_out(row)}, status_code=201)
+        if replayed:
+            await session.rollback()
+        else:
+            await session.commit()
+        return rendered
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Concurrent client binding; review the confirmed record") from exc
+    except BaseException:
+        await session.rollback()
+        raise
+
+
+router.add_api_route(
+    "/organizations/{org_id}/deals/{deal_id}/client-binding-preview-v2", preview_deal_client_binding_v2,
+    methods=["POST"], route_class_override=PrivateNoStoreRoute,
+)
+router.add_api_route(
+    "/organizations/{org_id}/deals/{deal_id}/client-binding-v2", claim_deal_client_binding_v2,
+    methods=["POST"], status_code=201, route_class_override=PrivateNoStoreRoute,
+)

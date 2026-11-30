@@ -6,8 +6,9 @@ PostgreSQL trigger contract is in deal_loss_guards.sql (installed by integration
 """
 import hashlib
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,6 +16,7 @@ from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, event, func, i
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.db.base import Base
+from core.domain.models import Counterparty
 from core.runtime.deps import get_core, get_session
 from core.services.auth import (
     EffectiveIdentityLookupError,
@@ -25,10 +27,13 @@ from core.services.auth import (
 from core.services.logistics import snapshot_hash
 from modules.sales.access import get_deal_access, get_deal_access_for_user, visible_deal_or_404
 from modules.sales.accounting_ownership import DealOwnership, immutable
+from modules.sales.crm_deal_rules import require_deal_rules
+from modules.sales.work_intake import card_intake_organization, deal_stage_organization
 from modules.sales.documents import lock_deal
 from modules.sales.models import Deal, DealDocument, LossReason, Stage
+from modules.sales.party_identity import confirmed_document_buyer_id
 from modules.sales.repository import record_stage
-from modules.sales.stages import canonical_stages
+from modules.sales.stages import canonical_stages, lock_stage_catalog
 
 
 class DealLossRequest(Base):
@@ -106,6 +111,20 @@ async def kind_map(session, funnel):
     return {row.code: row.kind for row in rows if row.is_active} if rows else {s["code"]: s["kind"] for s in canonical_stages() if s["funnel"] == funnel}
 
 
+def open_for_loss(deal, kinds):
+    return not deal.closed_date and kinds.get(deal.stage) in {"normal", "cond_lost"}
+
+
+async def require_work_owner(session, deal, actor):
+    from modules.hr.models import Employee
+
+    owner = await session.scalar(select(Employee.id).where(
+        Employee.id == actor.employee_id, Employee.status == "active",
+    ).with_for_update(read=True))
+    if owner is None or deal.owner_id != owner:
+        raise HTTPException(403, "Действие из очереди доступно действующему ответственному за сделку")
+
+
 async def current_writer(session, core, user):
     try:
         user = await resolve_effective_oidc_user(user, session)
@@ -116,13 +135,28 @@ async def current_writer(session, core, user):
     return user, await get_deal_access_for_user(session, user)
 
 
-async def lock_mutation(session, deal_id, access, core, user):
-    """Generic stage writers take the same lock order without requiring book access."""
+async def lock_mutation(session, deal_id, access, core, user, *, verify_ownership=False, read_only=False):
+    """Serialize stage commands and their exact previews without requiring book access."""
     await visible_deal_or_404(session, deal_id, access)
+    verify_ownership = verify_ownership and session.get_bind().dialect.name == "postgresql"
+    if verify_ownership and await session.scalar(text("SHOW transaction_isolation")) != "read committed":
+        raise HTTPException(409, "Обновите карточку в новой транзакции")
     owner = await session.get(DealOwnership, deal_id)
-    if owner and core is not None:
-        await core.services.accounting.lock_event_organization(session, owner.organization_id)
-    await lock_deal(session, deal_id)
+    organization_id = owner.organization_id if owner else await card_intake_organization(session, deal_id)
+    if organization_id is None and verify_ownership:
+        organization_id = await deal_stage_organization(session, deal_id)
+    if organization_id is not None and core is not None:
+        await core.services.accounting.lock_event_organization(session, organization_id)
+    if read_only:
+        await session.execute(select(Deal.id).where(Deal.id == deal_id).with_for_update(read=True))
+    else:
+        await lock_deal(session, deal_id)
+    if verify_ownership:
+        current_org = await session.scalar(
+            select(DealOwnership.organization_id).where(DealOwnership.deal_id == deal_id),
+        )
+        if current_org != (owner.organization_id if owner else None):
+            raise HTTPException(409, "Юрлицо сделки изменилось. Обновите карточку и повторите сохранение")
     user, access = await current_writer(session, core, user)
     deal = await visible_deal_or_404(session, deal_id, access)
     await session.refresh(deal)
@@ -144,7 +178,7 @@ async def guard_stage_definition(session, stage, changes):
     if any(k in changes and changes[k] != getattr(stage, k, None) for k in semantic):
         funnels = {stage.funnel, changes.get("funnel", stage.funnel)}
         if await session.scalar(select(Deal.id).where(Deal.funnel.in_(funnels)).limit(1)):
-            raise HTTPException(409, "Populated funnel semantics require an explicit migration")
+            raise HTTPException(409, "В воронке уже есть сделки. Сохраните правки названия или описания без изменения типа и активности стадии.")
 
 
 IDENTITY = ("id", "deal_id", "kind", "version", "content_sha256", "supersedes_id", "superseded_by_id")
@@ -157,6 +191,9 @@ def composition(docs):
 async def context(session, core, user, access, deal_id, org):
     # Hide foreign deals before book membership can disclose their existence.
     await visible_deal_or_404(session, deal_id, access)
+    if (session.get_bind().dialect.name == "postgresql"
+            and await session.scalar(text("SHOW transaction_isolation")) != "read committed"):
+        raise HTTPException(409, "Обновите сделку в новой транзакции")
     actor = await core.services.accounting.source_member(session, org, user)
     await visible_deal_or_404(session, deal_id, access)
     await lock_deal(session, deal_id)
@@ -269,16 +306,97 @@ async def invoice_progress(session, core, user, org, doc):
     return result
 
 
-async def progress(session, core, user, row, deal, docs):
+async def _shipment_status(session, core, org_id, docs, invoice_rows):
+    if not docs:
+        return "none_observed"
+    gateway = getattr(core.services, "wms_reservations", None)
+    read_register = getattr(gateway, "invoice_shipments_register", None)
+    if read_register is None:
+        return "unavailable"
+    try:
+        shipment = await read_register(session, org_id, [d.id for d in docs])
+    except (ValueError, KeyError, TypeError, ArithmeticError):
+        return "unavailable"
+    if (not isinstance(shipment, dict) or shipment.get("status") != "internal_acts_only"
+            or not isinstance(shipment.get("items"), list)):
+        return "unavailable"
+    if invoice_rows and shipment["items"]:
+        identities = {doc.id: (doc.version, doc.content_sha256) for doc in docs}
+        issued = {
+            act["document_id"] for act in shipment["items"]
+            if isinstance(act, dict)
+            and act.get("status") == "verified_internal_act"
+            and act.get("content_sha256")
+            and identities.get(act.get("document_id")) == (act.get("document_version"), act["content_sha256"])
+        }
+        for invoice in invoice_rows:
+            if invoice["document_id"] in issued and invoice["status"] != "cancelled":
+                invoice["blockers"] = [
+                    code for code in invoice["blockers"] if code != "chief_invoice_cancellation_required"
+                ] + ["physical_shipment_requires_return_workflow"]
+    return "shipment_observed" if shipment["items"] else "none_observed"
+
+
+async def closing_checks(session, core, user, org_id, deal_id, docs, *, work=False, invoice_rows=()):
+    """Current linked evidence, including earlier invoice versions and legacy deliveries."""
+    blockers = []
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    for start in range(0, len(docs), 500):
+        currencies = {doc.id: (doc.snapshot_json or {}).get("currency") if isinstance(doc.snapshot_json, dict)
+                      else None for doc in docs[start:start + 500]}
+        balances = await core.services.accounting.invoice_receivables(session, org_id, user, currencies, today)
+        for document_id, currency in currencies.items():
+            balance = balances.get(document_id, {})
+            if balance.get("status") == "open":
+                blockers.append({"code": "open_receivable", "document_id": document_id,
+                                 "currency": currency, "amount": balance["amount"]})
+            elif balance.get("status") not in {"settled", "no_posted_receivable"}:
+                blockers.append({"code": "receivable_requires_review", "document_id": document_id})
+    shipment = await _shipment_status(session, core, org_id, docs, invoice_rows) if work or invoice_rows else "none_observed"
+    wms = shipment if work else "none_observed"
+    # Acquire the logistics writer gate last, after the caller's document, WMS and accounting reads.
+    logistics = core.services.logistics
+    dispatch = await logistics.deal_dispatch_status(session, org_id, deal_id) if logistics else "unavailable"
+    if dispatch != "none_observed" or wms != "none_observed":
+        blockers.append({"code": "shipment_observed" if "shipment_observed" in (dispatch, wms) else "delivery_requires_review"})
+    return blockers
+
+
+async def loss_rule_blockers(session, core, deal, lost_stage):
+    if lost_stage is None:
+        return []
+    try:
+        await require_deal_rules(session, core, deal, deal.funnel, lost_stage, {})
+    except HTTPException as exc:
+        if exc.status_code != 422 or exc.detail.get("code") != "crm_deal_rule_fields_required":
+            raise
+        return [{"code": "required_deal_fields", "message": exc.detail["message"]}]
+    return []
+
+
+async def progress(session, core, user, row, deal, docs, *, check_rules=True):
     if row.command_hash != snapshot_hash(row.command) or row.digest != request_digest(row):
         raise HTTPException(409, "Stored loss request is corrupt")
     current = composition(docs)
     if current != row.snapshot["invoices"]:
         raise HTTPException(409, "Frozen invoice composition changed; reconciliation required")
     invoices = [await invoice_progress(session, core, user, row.organization_id, d) for d in docs]
+    if check_rules:
+        await lock_stage_catalog(session)
+    kinds = await kind_map(session, deal.funnel)
+    lost_stage = row.snapshot["lost_stage"]
+    ready = (row.state == "pending" and open_for_loss(deal, kinds)
+             and (deal.funnel, deal.stage) == (row.snapshot["funnel"], row.snapshot["stage"])
+             and kinds.get(lost_stage) == "lost")
+    blockers = await closing_checks(
+        session, core, user, row.organization_id, deal.id, docs, work="work" in row.command, invoice_rows=invoices,
+    )
+    if ready and check_rules:
+        blockers += await loss_rule_blockers(session, core, deal, lost_stage)
     return {"request_id": row.id, "request_digest": row.digest, "state": row.state,
         "organization_id": row.organization_id, "deal_id": row.deal_id,
-        "invoices": invoices, "ready_to_finalize": row.state == "pending" and all(x["ready"] for x in invoices),
+        "invoices": invoices, "deal_blockers": blockers,
+        "ready_to_finalize": ready and not blockers and all(x["ready"] for x in invoices),
         "customer_notification": "not_sent"}
 
 
@@ -297,7 +415,7 @@ class ResolveInput(BaseModel):
     evidence: str = Field(min_length=1, max_length=2000)
 
 
-async def resolve(session, core, user, row, deal, docs, actor, data, action):
+async def resolve(session, core, user, row, deal, docs, actor, data, action, *, work_undo=None):
     if row.digest != request_digest(row) or row.command_hash != snapshot_hash(row.command):
         raise HTTPException(409, "Stored loss request is corrupt")
     command = data.model_dump(mode="json")
@@ -311,20 +429,26 @@ async def resolve(session, core, user, row, deal, docs, actor, data, action):
         raise HTTPException(409, "Pending exact loss request required")
     if composition(docs) != row.snapshot["invoices"]:
         raise HTTPException(409, "Frozen invoice composition changed; reconciliation required")
-    status = (await progress(session, core, user, row, deal, docs) if action == "finalized" else {
+    status = (await progress(session, core, user, row, deal, docs, check_rules=False) if action == "finalized" else {
         "invoices": [{"document_id": d.id, "status": d.status, "reserve_status": d.reserve_status} for d in docs]})
     if action == "finalized" and not status["ready_to_finalize"]:
         raise HTTPException(409, detail=status)
     if (deal.funnel, deal.stage) != (row.snapshot["funnel"], row.snapshot["stage"]):
         raise HTTPException(409, "Deal stage changed during pending request")
-    if action == "finalized" and (await kind_map(session, deal.funnel)).get(row.snapshot["lost_stage"]) != "lost":
-        raise HTTPException(409, "Requested lost stage semantics changed")
+    if action == "finalized":
+        await lock_stage_catalog(session)
+        lost_stage = row.snapshot["lost_stage"]
+        if (await kind_map(session, deal.funnel)).get(lost_stage) != "lost":
+            raise HTTPException(409, "Requested lost stage semantics changed")
+        await require_deal_rules(session, core, deal, deal.funnel, lost_stage, {})
     receipt = DealLossResolution(id=str(data.request_key), request_id=row.id, action=action,
         command=command, command_hash=snapshot_hash(command), snapshot={"request_digest": row.digest,
             "organization_id": row.organization_id, "deal_id": row.deal_id,
             "from_stage": deal.stage, "funnel": deal.funnel,
             "to_stage": row.snapshot["lost_stage"] if action == "finalized" else deal.stage,
             "invoices": status["invoices"], "composition": row.snapshot["invoices"]}, actor=actor)
+    if "work" in row.command:
+        receipt.created_at = datetime.now(timezone.utc)
     receipt.digest = resolution_digest(receipt)
     session.add(receipt)
     await session.flush()
@@ -334,12 +458,20 @@ async def resolve(session, core, user, row, deal, docs, actor, data, action):
         if action == "finalized":
             deal.lost_reason_code = row.command["reason_code"]
             deal.lost_comment = row.command["comment"]
-            deal.closed_date = date.today().strftime("%d.%m.%Y")
+            closed_on = datetime.now(ZoneInfo("Europe/Minsk")).date() if "work" in row.command else date.today()
+            deal.closed_date = closed_on.strftime("%d.%m.%Y")
             session.info["deal_loss_transition"] = (deal.id, deal.funnel, deal.stage, row.snapshot["lost_stage"])
-            record_stage(session, deal, row.snapshot["lost_stage"], by=actor)
-        core.event_bus.emit(session, "sales.deal.loss_" + action, {
+            stage_event = record_stage(session, deal, row.snapshot["lost_stage"], by=actor)
+        payload = {
             "deal_id": deal.id, "organization_id": row.organization_id, "request_id": row.id,
-            "resolution_id": receipt.id, "digest": receipt.digest, "by": actor})
+            "resolution_id": receipt.id, "digest": receipt.digest, "by": actor,
+        }
+        if work_undo is not None:
+            from modules.sales.work_refusal import save_refusal_undo_basis
+
+            await save_refusal_undo_basis(session, core, row, deal, stage_event, payload, work_undo)
+        else:
+            core.event_bus.emit(session, "sales.deal.loss_" + action, payload)
         await session.flush()
     finally:
         session.info.pop("deal_loss_transition", None)
@@ -354,10 +486,22 @@ def assert_principal(actor, expected_principal):
 async def request_loss(session, core, user, access, deal_id, data, expected_principal):
     deal, docs, actor, user = await context(session, core, user, access, deal_id, data.organization_id)
     assert_principal(actor, expected_principal)
-    command = data.model_dump(mode="json")
+    work_actor = None
+    if data.work is not None:
+        from modules.sales.work_queue import _work_read_context
+
+        installation, work_actor, _ = await _work_read_context(session, core, user)
+        if (installation.organization_id != data.organization_id
+                or installation.revision != data.work.installation_revision
+                or data.work.principal != f"app_user:{work_actor.id}"):
+            raise HTTPException(409, "Сотрудник или организация изменились. Откройте очередь заново")
+        if not data.finalize_if_empty:
+            raise HTTPException(422, "Подтвердите закрытие сделки")
+    command = data.model_dump(mode="json", exclude={"work"} if data.work is None else None)
     prior = await session.get(DealLossRequest, str(data.request_key), populate_existing=True)
     if prior:
-        if prior.organization_id != data.organization_id or prior.deal_id != deal_id or prior.command != command:
+        if (prior.organization_id != data.organization_id or prior.deal_id != deal_id or prior.command != command
+                or data.work is not None and prior.actor != actor):
             raise HTTPException(409, "Loss request key already used for a different command")
         if prior.digest != request_digest(prior) or prior.command_hash != snapshot_hash(command):
             raise HTTPException(409, "Stored loss request is corrupt")
@@ -367,11 +511,14 @@ async def request_loss(session, core, user, access, deal_id, data, expected_prin
                 "command_hash": prior.command_hash, "actor": prior.actor,
                 "command": prior.command, "snapshot": prior.snapshot, "replayed": True,
                 "resolution": resolution_output(receipt) if receipt else None}
+    if work_actor is not None:
+        await require_work_owner(session, deal, work_actor)
     await assert_not_pending(session, deal_id)
+    await lock_stage_catalog(session)
     kinds = await kind_map(session, deal.funnel)
     lost = next((code for code, kind in kinds.items() if kind == "lost"), None)
-    if lost is None or kinds.get(deal.stage) == "lost":
-        raise HTTPException(409, "An open deal and configured lost stage are required")
+    if lost is None or not open_for_loss(deal, kinds):
+        raise HTTPException(409, "Для отказа нужна открытая сделка и действующая стадия отказа")
     codes = set((await session.scalars(select(LossReason.code).where(LossReason.active))).all())
     catalog_exists = bool(codes) or await session.scalar(select(LossReason.code).limit(1)) is not None
     if catalog_exists and data.reason_code not in codes:
@@ -379,6 +526,12 @@ async def request_loss(session, core, user, access, deal_id, data, expected_prin
     snapshot = {"funnel": deal.funnel, "stage": deal.stage, "lost_stage": lost, "invoices": composition(docs)}
     if snapshot_hash(snapshot) != data.expected_composition_digest:
         raise HTTPException(409, "Deal or invoice composition changed; obtain a new preview")
+    await require_deal_rules(session, core, deal, deal.funnel, lost, {})
+    work_undo = None
+    if work_actor is not None and data.work.draft is not None:
+        from modules.sales.work_refusal import prepare_refusal_undo
+
+        work_undo = await prepare_refusal_undo(session, deal, data.organization_id, work_actor.id, data)
     row = DealLossRequest(id=str(data.request_key), organization_id=data.organization_id, deal_id=deal_id,
         command=command, command_hash=snapshot_hash(command), snapshot=snapshot, actor=actor, state="pending")
     row.digest = request_digest(row)
@@ -387,10 +540,11 @@ async def request_loss(session, core, user, access, deal_id, data, expected_prin
     core.event_bus.emit(session, "sales.deal.loss_requested", {"deal_id": deal_id,
         "organization_id": data.organization_id, "request_id": row.id, "digest": row.digest, "by": actor})
     receipt = None
-    if not docs and data.finalize_if_empty:
+    if data.work is not None or (not docs and data.finalize_if_empty):
         receipt = await resolve(session, core, user, row, deal, docs, actor, ResolveInput(
             request_key=data.request_key, expected_request_digest=row.digest,
-            evidence="Explicit finalize_if_empty request"), "finalized")
+            evidence="Confirmed from Sales Work" if data.work is not None else "Explicit finalize_if_empty request"),
+            "finalized", work_undo=work_undo)
     return {"request_id": row.id, "request_digest": row.digest, "state": row.state,
             "organization_id": row.organization_id, "deal_id": row.deal_id,
             "command_hash": row.command_hash, "actor": row.actor,
@@ -418,18 +572,25 @@ async def loss_context(deal_id: int, session=Depends(get_session), core=Depends(
             raise HTTPException(409, "Deal organization changed; reload context")
         actor = user.keycloak_user_id or user.username
         organization = None
+        confirmed_deal_label = None
         if org is not None:
             actor = await core.services.accounting.source_member(session, org, user)
             organizations = await core.services.accounting.source_organizations(session, user)
             organization = next((item for item in organizations if item["id"] == org), None)
             if organization is None:
                 raise HTTPException(403, "Current organization access is required")
+            buyer_name = await session.scalar(select(Counterparty.name)
+                .join(Deal, Counterparty.id == confirmed_document_buyer_id())
+                .where(Deal.id == deal_id))
+            if buyer_name and buyer_name.strip():
+                confirmed_deal_label = f"№ {deal.number} · {buyer_name.strip()}"
         kinds = await kind_map(session, deal.funnel)
         active = await pending(session, deal_id) if org is not None else None
         latest = await session.scalar(select(DealLossRequest).where(
             DealLossRequest.deal_id == deal_id, DealLossRequest.organization_id == org)
             .order_by(DealLossRequest.created_at.desc(), DealLossRequest.id.desc()).limit(1)) if org else None
         result = {"deal_id": deal_id, "principal": actor, "organization_id": org,
+                  "confirmed_deal_label": confirmed_deal_label,
                   "organization": organization, "mapping_required": org is None,
                   "funnel": deal.funnel, "stage": deal.stage,
                   "lost_stage": next((code for code, kind in kinds.items() if kind == "lost"), None),
@@ -444,10 +605,11 @@ async def loss_context(deal_id: int, session=Depends(get_session), core=Depends(
 
 
 @router.get("/organizations/{org_id}/deals/{deal_id}/loss-preview")
-async def preview(org_id: int, deal_id: int, session=Depends(get_session), core=Depends(get_core),
+async def preview(org_id: int, deal_id: int, work: bool = False, session=Depends(get_session), core=Depends(get_core),
                   user=Depends(require_permission("sales.deal.write")), access=Depends(get_deal_access)):
     try:
         deal, docs, _, user = await context(session, core, user, access, deal_id, org_id)
+        await lock_stage_catalog(session)
         kinds = await kind_map(session, deal.funnel)
         snapshot = {"funnel": deal.funnel, "stage": deal.stage,
             "lost_stage": next((c for c, k in kinds.items() if k == "lost"), None), "invoices": composition(docs)}
@@ -455,6 +617,11 @@ async def preview(org_id: int, deal_id: int, session=Depends(get_session), core=
         result = {"organization_id": org_id, "deal_id": deal_id, "snapshot": snapshot,
             "composition_digest": snapshot_hash(snapshot), "pending_request_id": active.id if active else None,
             "invoices": [await invoice_progress(session, core, user, org_id, d) for d in docs]}
+        result["deal_blockers"] = await closing_checks(
+            session, core, user, org_id, deal_id, docs, work=work, invoice_rows=result["invoices"],
+        )
+        if open_for_loss(deal, kinds):
+            result["deal_blockers"] += await loss_rule_blockers(session, core, deal, snapshot["lost_stage"])
         await session.commit()
         return result
     except Exception:

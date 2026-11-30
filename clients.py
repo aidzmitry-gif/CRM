@@ -23,7 +23,9 @@ from modules.sales.access import (
     scope_counterparties,
     scope_deals,
 )
+from modules.sales.client_document_register import DealClientBinding
 from modules.sales.models import CallLog, CrmClient, Deal, DealDocument
+from modules.sales.party_identity import confirmed_document_buyer_id
 from modules.sales.schemas import CallOut, DocumentOut
 
 router = APIRouter()
@@ -349,18 +351,22 @@ async def counterparty_relationships(
     offset: int = Query(default=0, ge=0, le=2_147_483_647),
     limit: int = Query(default=20, ge=1, le=50),
     contact_id: int | None = Query(default=None, gt=0),
+    deal_id: int | None = Query(default=None, gt=0),
     session: AsyncSession = Depends(get_session),
     _: CurrentUser = Depends(require_permission("sales.deal.read")),
     access: DealAccess = Depends(get_deal_access),
 ):
     """Read one bounded relationship list for an explicitly visible MDM client."""
-    client = await responsible_counterparty(session, mdm_id, access)
     if contact_id is not None and kind != "contacts":
         raise HTTPException(422, "contact_id допустим только для kind=contacts")
-    page = dict(counterparty_id=client.id, offset=offset, limit=limit)
+    if deal_id is not None and kind != "deals":
+        raise HTTPException(422, "deal_id допустим только для kind=deals")
+    if deal_id is None:
+        await responsible_counterparty(session, mdm_id, access)
+    page = dict(counterparty_id=mdm_id, offset=offset, limit=limit)
 
     if kind == "contacts":
-        stmt = select(Contact).where(Contact.counterparty_id == client.id)
+        stmt = select(Contact).where(Contact.counterparty_id == mdm_id)
         if contact_id is not None:
             stmt = stmt.where(Contact.id == contact_id)
         total = await session.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
@@ -369,22 +375,40 @@ async def counterparty_relationships(
         return RelationshipContactsPage(
             kind="contacts", **page, total=total,
             items=[RelationshipContactOut(
-                id=row.id, counterparty_id=client.id, full_name=row.full_name,
+                id=row.id, counterparty_id=mdm_id, full_name=row.full_name,
                 phone=row.phone, email=row.email, is_primary=row.is_primary,
             ) for row in rows],
         )
 
     if kind == "deals":
         linked_clients = scope_clients(
-            select(CrmClient.id).where(CrmClient.counterparty_id == client.id), access,
+            select(CrmClient.id).where(CrmClient.counterparty_id == mdm_id), access,
         )
         exact_client_link = Deal.crm_client_id.in_(linked_clients)
         consistent_direct_link = and_(
-            Deal.counterparty_id == client.id,
+            Deal.counterparty_id == mdm_id,
             or_(Deal.crm_client_id.is_(None), exact_client_link),
         )
         consistent_client_link = and_(Deal.counterparty_id.is_(None), exact_client_link)
-        stmt = scope_deals(select(Deal).where(or_(consistent_direct_link, consistent_client_link)), access)
+        matches_client = or_(consistent_direct_link, consistent_client_link)
+        if deal_id is not None:
+            visible_crm_clients = scope_clients(select(CrmClient.id), access)
+            has_document_buyer = select(DealClientBinding.deal_id).where(
+                DealClientBinding.deal_id == Deal.id,
+            ).exists()
+            matches_client = or_(
+                and_(~has_document_buyer, matches_client),
+                and_(confirmed_document_buyer_id() == mdm_id,
+                     or_(Deal.crm_client_id.is_(None), Deal.crm_client_id.in_(visible_crm_clients))),
+            )
+        stmt = scope_deals(select(Deal).where(matches_client), access)
+        if deal_id is not None:
+            active = await session.scalar(select(Counterparty.id).where(
+                Counterparty.id == mdm_id, Counterparty.is_active.is_(True), Counterparty.merged_into_id.is_(None),
+            ))
+            anchor = await session.scalar(stmt.with_only_columns(Deal.id).where(Deal.id == deal_id))
+            if active is None or anchor is None:
+                raise HTTPException(404, "Связанные сделки не найдены")
         total = await session.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
         rows = (await session.scalars(stmt.order_by(Deal.id.desc()).offset(offset).limit(limit))).all()
         managers = await manager_labels(session, (row.owner_id for row in rows))
@@ -398,7 +422,7 @@ async def counterparty_relationships(
             ) for row in rows],
         )
 
-    stmt = scope_calls(select(CallLog).where(CallLog.counterparty_id == client.id), access)
+    stmt = scope_calls(select(CallLog).where(CallLog.counterparty_id == mdm_id), access)
     total = await session.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     rows = (await session.scalars(stmt.order_by(CallLog.started_at.desc(), CallLog.id.desc())
                                   .offset(offset).limit(limit))).all()
@@ -406,17 +430,17 @@ async def counterparty_relationships(
     valid_contact_ids = set()
     if contact_ids:
         valid_contact_ids = set((await session.scalars(select(Contact.id).where(
-            Contact.id.in_(contact_ids), Contact.counterparty_id == client.id,
+            Contact.id.in_(contact_ids), Contact.counterparty_id == mdm_id,
         ))).all())
     linked_client_rows = (await session.execute(scope_clients(
-        select(CrmClient.id).where(CrmClient.counterparty_id == client.id), access,
+        select(CrmClient.id).where(CrmClient.counterparty_id == mdm_id), access,
     ))).scalars().all()
     linked_client_ids = {client_id for client_id in linked_client_rows}
     crm_client_id = next(iter(linked_client_ids)) if len(linked_client_ids) == 1 else None
     return RelationshipCallsPage(
         kind="calls", **page, total=total,
         items=[CallOut.model_validate(row).model_copy(update={
-            "counterparty_id": client.id,
+            "counterparty_id": mdm_id,
             "contact_id": row.contact_id if row.contact_id in valid_contact_ids else None,
             "crm_client_id": crm_client_id,
         }) for row in rows],

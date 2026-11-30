@@ -27,7 +27,7 @@ from core.db.base import Base
 from core.runtime.deps import get_core
 from core.services.auth import get_current_user
 from modules.sales.access import DealAccess, get_deal_access
-from modules.sales.accounting_ownership import context, immutable
+from modules.sales.accounting_ownership import immutable, invoice_review_context
 from modules.sales.invoice_money_basis import canonical, evaluate_invoice_money_basis
 from modules.sales.invoice_settlements import invoice
 
@@ -111,7 +111,7 @@ async def require_current(session, organization_id, doc, basis, reconciliation_i
 
 
 @router.get("/organizations/{org_id}/invoices/{document_id}/money-reconciliation")
-async def preview(org_id: int, document_id: int, ctx=Depends(context),
+async def preview(org_id: int, document_id: int, ctx=Depends(invoice_review_context),
                   access: DealAccess = Depends(get_deal_access), core=Depends(get_core), user=Depends(get_current_user)):
     session, _ = ctx
     doc = await invoice(session, org_id, document_id, access)
@@ -134,7 +134,7 @@ async def preview(org_id: int, document_id: int, ctx=Depends(context),
 
 
 @router.post("/organizations/{org_id}/invoices/{document_id}/money-reconciliation", status_code=201)
-async def confirm(org_id: int, document_id: int, data: ReconciliationInput, ctx=Depends(context),
+async def confirm(org_id: int, document_id: int, data: ReconciliationInput, ctx=Depends(invoice_review_context),
                   access: DealAccess = Depends(get_deal_access), core=Depends(get_core), user=Depends(get_current_user)):
     session, actor = ctx
     doc = await invoice(session, org_id, document_id, access)

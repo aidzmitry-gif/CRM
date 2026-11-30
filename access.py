@@ -10,14 +10,37 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config.settings import get_settings
 from core.domain.models import Counterparty
+from core.services.auth import has_permission
 from core.services.crm_access import CrmAccess as DealAccess
 from core.services.crm_access import get_crm_access as get_deal_access
 from core.services.crm_access import (
-    get_crm_access_for_user as get_deal_access_for_user,  # noqa: F401 - command API
+    get_crm_access_for_user as get_deal_access_for_user,
 )
 from core.services.crm_owners import resolve_crm_owner
 from modules.sales.models import CallLog, Deal, DealTask, DealTaskCrmLink
+
+
+async def lock_current_deal_writer(session, core, claimed_user, deal):
+    """Recheck a persisted CRM writer after the caller has locked the deal."""
+    from modules.sales.catalog_price_access import (
+        CatalogPriceAuthorizationError,
+        _current_sales_identity,
+    )
+
+    try:
+        account, user = await _current_sales_identity(
+            session, claimed_user, auth_mode=get_settings().auth_mode, user_lock="share",
+        )
+    except CatalogPriceAuthorizationError as exc:
+        raise HTTPException(403, "Требуется действующая учётная запись CRM") from exc
+    if not has_permission(core, user, "sales.deal.write"):
+        raise HTTPException(403, "Недостаточно прав: sales.deal.write")
+    access = await get_deal_access_for_user(session, user)
+    if access.own_only and deal.owner_id != access.employee_id:
+        raise HTTPException(404, "Сделка не найдена")
+    return account, user, access
 
 
 def scope_deals(stmt, access: DealAccess):
@@ -35,9 +58,17 @@ def unique_counterparty_names():
 def scope_counterparties(stmt, access: DealAccess):
     if not access.own_only:
         return stmt
-    return stmt.where(
-        Counterparty.name.in_(scope_deals(select(Deal.counterparty).where(Deal.crm_client_id.is_(None)), access)),
-        Counterparty.name.in_(unique_counterparty_names()),
+    owned_legacy = scope_deals(select(Deal.id).where(Deal.crm_client_id.is_(None)), access)
+    return stmt.where(owned_legacy.where(counterparty_matches_legacy_deal()).exists())
+
+
+def counterparty_matches_legacy_deal():
+    return or_(
+        Deal.counterparty_id == Counterparty.id,
+        and_(
+            Deal.counterparty_id.is_(None), Deal.counterparty == Counterparty.name,
+            Counterparty.name.in_(unique_counterparty_names()),
+        ),
     )
 
 
@@ -142,7 +173,7 @@ def require_owner_assignment(access: DealAccess, owner_id: int | None) -> int | 
 
 
 async def resolve_owner_assignment(
-    session: AsyncSession, access: DealAccess, owner_id: int | None
+    session: AsyncSession, access: DealAccess, owner_id: int | None, *, repair: bool = False,
 ) -> tuple[int | None, str | None]:
     """Return a real active CRM employee identity for a new assignment.
 
@@ -152,16 +183,27 @@ async def resolve_owner_assignment(
     assigned_id = require_owner_assignment(access, owner_id)
     if assigned_id is None:
         return None, None
-    assigned = await resolve_crm_owner(session, employee_id=assigned_id)
+    assigned = await resolve_crm_owner(session, employee_id=assigned_id, lock=repair)
+    if repair:
+        from modules.hr.models import Employee
+
+        active = await session.scalar(select(Employee.id).where(
+            Employee.id == assigned_id, Employee.status == "active",
+        ).with_for_update(read=True))
+        if active is None:
+            raise HTTPException(422, detail={
+                "code": "crm_deal_identity_required", "message": "Выберите действующего сотрудника CRM",
+            })
     return assigned.employee_id, assigned.full_name
 
 
 # An own-scope request reaches only endpoints that explicitly call
 # ``visible_deal_or_404`` or apply ``scope_deals``. New Sales endpoints are denied
-# automatically until their author adds an object guard and opts them in here.
+# automatically. Shared references can opt in if they contain no deal data.
 _OWN_ROUTE_NAMES = frozenset(
     {
         "board",
+        "pipeline_stage_observations",
         "shipping_association_preview", "shipping_association_confirm", "shipping_envelope_prepare",
         "pipeline_analytics",
         "pipeline_stage_metrics",
@@ -170,16 +212,32 @@ _OWN_ROUTE_NAMES = frozenset(
         "list_stages",
         "loss_reasons",
         "get_deal",
+        "deal_handoff",
+        "preview_deal_funnel_transition",
+        "update_funnel_transition_task_deadline",
+        "deal_catalog_price_context",
+        "update_deal_catalog_price_context_v2",
         "update_deal",
         "create_deal",
         "list_skus",
+        "catalog_availability",
         "price_info",
         "deal_margin",
         "deal_margin_reconcile",
         "pipeline_margin_forecast",
         "lose_deal",
-        "win_deal",
+        "win_deal", "win_deal_in_stage",
+        "get_win_command_context", "post_win_command", "get_win_command_receipt",
+        "post_deal_next_step_task_command", "get_deal_next_step_task_receipt",
+        "post_deal_task_create_command", "get_deal_task_create_command_receipt",
+        "get_deal_task_create_context",
+        "get_deal_task_participants",
+        "resolve_next_step_wall_time",
+        "get_win_intent_read_context", "discover_win_intents",
         "deal_history",
+        "deal_field_history",
+        "get_deal_stage_undo_context",
+        "undo_deal_stage",
         "deal_timeline_comments",
         "list_deal_timeline_comment_attachments",
         "download_deal_timeline_comment_attachment",
@@ -188,8 +246,16 @@ _OWN_ROUTE_NAMES = frozenset(
         "create_task",
         "update_task",
         "list_deal_items",
+        "get_deal_item_request",
+        "get_saved_call_item_request",
         "repeat_last_order",
+        "repeat_order_context",
+        "create_repeat_order",
         "add_deal_item",
+        "add_catalog_deal_item_v2",
+        "add_saved_call_deal_item",
+        "reselect_deal_item_catalog_price",
+        "reselect_deal_item_origin_selection",
         "update_deal_item",
         "delete_deal_item",
         "list_contacts",
@@ -199,17 +265,36 @@ _OWN_ROUTE_NAMES = frozenset(
         "counterparty_relationships",
         "list_crm_client_contacts", "add_crm_client_contact", "primary_crm_client_contact", "list_crm_client_deals", "list_crm_client_documents",
         "list_crm_contacts",
+        "get_sales_work_queue",
+        "preview_sales_work_continuation",
+        "get_sales_work_history",
+        "get_sales_work_drafts",
+        "put_sales_work_draft",
+        "undo_work_contact",
+        "undo_work_refusal",
         "add_contact",
         "set_primary_contact",
         "list_chats",
+        "search_chats",
         "list_documents",
+        "list_contract_templates",
+        "list_contract_invoice_options",
         "create_document",
         "preview_invoice",
-        "prepare_contract", "revise_document", "update_document_draft", "issue_document",
+        "preview_invoice_v2",
+        "issue_invoice_v2",
+        "reconcile_invoice_issuance_v2",
+        "issue_invoice_v3",
+        "reconcile_invoice_issuance_v3",
+        "reconcile_invoice_issuance",
+        "preview_issued_invoice_reservation",
+        "reserve_issued_invoice",
+        "reconcile_late_reservation",
+        "prepare_contract", "revise_document", "update_document_draft", "document_field_history", "issue_document",
         "decide_document", "render_document", "document_snapshot", "render_package",
         "render_saved_package", "send_package", "preview_document",
         "list_messages",
-        "list_calls", "get_call", "call_comment", "call_result", "call_link_deal",
+        "list_calls", "get_call", "call_comment", "call_result", "call_link_deal", "call_deal_creation_context",
         "calls_stream",
         "create_message",
         "mark_messages_read",

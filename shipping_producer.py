@@ -7,6 +7,7 @@ from pydantic import Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from config.access import is_package_allowed
 from core.domain.models import User
 from core.runtime.deps import get_core, get_session
 from core.services.auth import get_current_user, has_permission, resolve_effective_oidc_user
@@ -58,7 +59,7 @@ def conflict(message):
     raise HTTPException(409, message)
 
 
-async def current_actor(core, session, user, permission):
+async def current_actor(core, session, user, permission, *, invoice_review_org=None):
     if user is None or (not user.keycloak_user_id and (
         core.services.config.auth_mode != "dev" or user.username in {"", "anonymous"}
     )):
@@ -70,7 +71,9 @@ async def current_actor(core, session, user, permission):
         raise HTTPException(403, "Inactive actor")
     effective = await resolve_effective_oidc_user(user, session)
     if not has_permission(core, effective, permission):
-        raise HTTPException(403, f"Permission required: {permission}")
+        if invoice_review_org is None or not is_package_allowed("accounting", effective.roles):
+            raise HTTPException(403, f"Permission required: {permission}")
+        await core.services.accounting.source_owner_authority(session, invoice_review_org, effective)
     return effective, effective.keycloak_user_id or effective.username
 
 
@@ -91,7 +94,9 @@ class SalesShippingProducer:
         self.core, self.services = core, core.services
 
     async def _invoice_snapshot_records(self, session, exact, user):
-        user, _ = await current_actor(self.core, session, user, "sales.deal.read")
+        user, _ = await current_actor(
+            self.core, session, user, "sales.deal.read", invoice_review_org=exact["organization_id"],
+        )
         orgs = await self.services.accounting.source_organizations(session, user)
         if exact["organization_id"] not in {row["id"] for row in orgs}:
             raise HTTPException(403, "producer_scope_unavailable")
