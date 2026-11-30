@@ -3,7 +3,7 @@ import hashlib
 import math
 import re
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Literal
 
 from fastapi import HTTPException
@@ -19,8 +19,8 @@ from pydantic import (
 )
 from sqlalchemy import select
 
-from modules.accounting.models import AccessGrant, Organization
 from core.services.wms import origin_allocation_payload
+from modules.accounting.models import AccessGrant, Organization
 from modules.sales import documents
 from modules.sales.access import DealAccess, visible_deal_or_404
 from modules.sales.accounting_ownership import DealOwnership

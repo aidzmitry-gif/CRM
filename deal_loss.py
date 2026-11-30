@@ -28,12 +28,12 @@ from core.services.logistics import snapshot_hash
 from modules.sales.access import get_deal_access, get_deal_access_for_user, visible_deal_or_404
 from modules.sales.accounting_ownership import DealOwnership, immutable
 from modules.sales.crm_deal_rules import require_deal_rules
-from modules.sales.work_intake import card_intake_organization, deal_stage_organization
 from modules.sales.documents import lock_deal
 from modules.sales.models import Deal, DealDocument, LossReason, Stage
 from modules.sales.party_identity import confirmed_document_buyer_id
 from modules.sales.repository import record_stage
 from modules.sales.stages import canonical_stages, lock_stage_catalog
+from modules.sales.work_intake import card_intake_organization, deal_stage_organization
 
 
 class DealLossRequest(Base):

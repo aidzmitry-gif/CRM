@@ -12,7 +12,13 @@ from modules.sales.models import (
     DealNextStepTaskReceipt,
     DealTask,
 )
-from modules.sales.work_intake import direct_intake, has_book_ownership, lead_intake, unclaimed_intake, without_book_ownership
+from modules.sales.work_intake import (
+    direct_intake,
+    has_book_ownership,
+    lead_intake,
+    unclaimed_intake,
+    without_book_ownership,
+)
 
 
 async def step_sources_available(session) -> tuple[bool, bool]:

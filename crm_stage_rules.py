@@ -5,7 +5,11 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from sqlalchemy import select
 
-from modules.sales.crm_config_access import CRMConfigAuthority, CRMConfigContextConflict, CRMConfigTargetNotFound
+from modules.sales.crm_config_access import (
+    CRMConfigAuthority,
+    CRMConfigContextConflict,
+    CRMConfigTargetNotFound,
+)
 from modules.sales.crm_config_templates import CRMCardTemplateVersion, TemplateConflict
 from modules.sales.stages import active_board_stages, lock_stage_catalog
 

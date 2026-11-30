@@ -248,7 +248,10 @@ def _contains_id(session, column, ids, parameter):
 
 async def _open_invoices_by_deal(session, core, organization_id, user, employee_id, today):
     from modules.sales.invoice_issuance import InvoiceIssuanceReceipt
-    from modules.sales.invoice_settlements import collectible_receivable, foreign_receivable_dimensions
+    from modules.sales.invoice_settlements import (
+        collectible_receivable,
+        foreign_receivable_dimensions,
+    )
 
     # Read lightweight identities first; load original HTML only for positive positions.
     invoices = (await session.execute(select(

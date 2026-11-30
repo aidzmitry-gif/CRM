@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
+    UUID4,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -18,7 +19,6 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StrictStr,
-    UUID4,
     computed_field,
     field_validator,
     model_serializer,

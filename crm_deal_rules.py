@@ -33,6 +33,7 @@ from modules.sales.deal_receiving import DealReceivingMethod, receiving_method_a
 from modules.sales.meeting_step import bind_meeting_step, current_meeting_binding
 from modules.sales.models import Deal, DealDocument, DealNextStepBinding, DealTask, Stage
 from modules.sales.schemas import DealCardRuleProblem, DealCardRulesOut, DealCardStepScope
+from modules.sales.stages import stage_scope_filter
 from modules.sales.work_intake import (
     card_intake_organization,
     direct_intake,
@@ -41,7 +42,6 @@ from modules.sales.work_intake import (
     lead_card_values_available,
     without_book_ownership,
 )
-from modules.sales.stages import stage_scope_filter
 
 NATIVE_FIELDS = {
     "title": "title",

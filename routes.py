@@ -32,13 +32,18 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
-from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select, text, tuple_
+from sqlalchemy import String, and_, cast, delete, func, literal, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.access import is_super
 from core.db.errors import TRANSACTION_RETRY_DETAIL, is_retryable_transaction_error
-from core.domain.installation import CrmDirectDealIntake, CrmRepeatOrderSource, CrmWorkIntake, PlatformInstallation
+from core.domain.installation import (
+    CrmDirectDealIntake,
+    CrmRepeatOrderSource,
+    CrmWorkIntake,
+    PlatformInstallation,
+)
 from core.domain.models import (
     Approval,
     AuditLog,
@@ -120,7 +125,10 @@ from modules.sales.catalog_pricing import (
 )
 from modules.sales.chat_search import ChatSearchPage, scope_chat_deals, search_chat_archive
 from modules.sales.crm_deal_rules import (
-    read_deal_card_rules, renew_funnel_step_deadline, renewable_funnel_step_task, require_deal_rules,
+    read_deal_card_rules,
+    renew_funnel_step_deadline,
+    renewable_funnel_step_task,
+    require_deal_rules,
 )
 from modules.sales.current_step import current_step_task_id, step_sources_available
 from modules.sales.deal_field_events import emit_ship_deadline
@@ -211,7 +219,6 @@ from modules.sales.schemas import (
     AiDraftOut,
     AiTextOut,
     BoardDealCreate,
-    DealBoardCreationScope,
     BoardDealRead,
     BoardDeferredContact,
     BoardInvoiceAmount,
@@ -239,6 +246,7 @@ from modules.sales.schemas import (
     CounterpartyRef,
     CrmContactOut,
     CurrentStepTaskOut,
+    DealBoardCreationScope,
     DealCardStepCommand,
     DealCardStepContextOut,
     DealCardStepReceiptOut,
@@ -247,10 +255,11 @@ from modules.sales.schemas import (
     DealCatalogPriceCurrencyPatchV2Out,
     DealCreate,
     DealDetailOut,
+    DealDocumentListOut,
+    DealEditResult,
     DealExpectedTransition,
     DealFunnelTaskDeadlineUpdate,
     DealFunnelTransitionPreview,
-    DealEditResult,
     DealHandoffOut,
     DealItemCatalogContext,
     DealItemCatalogPriceOut,
@@ -295,7 +304,6 @@ from modules.sales.schemas import (
     DealWinReceiptOut,
     DealWinReconcileOut,
     DealWinStageIn,
-    DealDocumentListOut,
     DocumentCreate,
     DocumentDecision,
     DocumentDraftUpdate,
@@ -371,12 +379,11 @@ from modules.sales.schemas import (
 )
 from modules.sales.shipping_producer import router as shipping_router
 from modules.sales.stages import (
-    INCOMING_DEAL_STAGE,
     DEFAULT_FUNNEL,
     FUNNELS,
+    INCOMING_DEAL_STAGE,
     ORGANIZATION_STAGE_PREFIX,
     PROBABILITY_BY_STAGE,
-    STAGES,
     active_stage_catalog,
     canonical_stages,
     global_stage_filter,
@@ -399,20 +406,24 @@ from modules.sales.work_drafts import (
     get_sales_work_drafts,
     put_sales_work_draft,
 )
+from modules.sales.work_intake import (
+    card_intake_organization,
+    deal_stage_organization,
+    require_transition_stage_organization,
+    resolve_card_step_scope,
+)
+from modules.sales.work_intake import (
+    require_crm_board_member as _require_crm_board_member,
+)
+from modules.sales.work_intake import (
+    stage_organization_for_actor as _stage_organization_for_actor,
+)
 from modules.sales.work_queue import (
     SalesWorkHistoryPage,
     SalesWorkQueuePage,
     get_sales_work_history,
     get_sales_work_queue,
     preview_sales_work_continuation,
-)
-from modules.sales.work_intake import (
-    card_intake_organization,
-    deal_stage_organization,
-    require_crm_board_member as _require_crm_board_member,
-    require_transition_stage_organization,
-    resolve_card_step_scope,
-    stage_organization_for_actor as _stage_organization_for_actor,
 )
 from modules.sales.work_refusal import undo_work_refusal
 from modules.sales.work_undo import WorkContactUndoResult, undo_work_contact
@@ -1665,7 +1676,13 @@ async def pipeline_stage_observations(
     """Confirmed stage entrances and links for R9.4 under the board's access rules."""
     from modules.sales.crm_config_access import CRMConfigContextConflict
     from modules.sales.crm_stage_rules import read_rules
-    from modules.sales.stage_observation import DeferredTask, after_business_day, business_day, compare_quarter, observe
+    from modules.sales.stage_observation import (
+        DeferredTask,
+        after_business_day,
+        business_day,
+        compare_quarter,
+        observe,
+    )
 
     today = business_day(_utcnow())
     if not date_from <= date_to <= as_of <= today:
@@ -5388,7 +5405,10 @@ async def create_task(
     access: DealAccess = Depends(get_deal_access),
 ):
     """Поставить задачу по сделке (SALES-41) — событие ``sales.task.created`` (→ audit)."""
-    from modules.sales.task_create_command import _current_task_installation_scope, write_deal_task_plan
+    from modules.sales.task_create_command import (
+        _current_task_installation_scope,
+        write_deal_task_plan,
+    )
     from modules.sales.task_plan import plan_assignee
 
     if payload.kind == "meeting" or payload.plan is not None:
@@ -5441,7 +5461,10 @@ async def update_task(
     """Изменить задачу: перенос срока / исполнение / отмена. При закрытии (``done``)
     ставит ``done_at`` и публикует ``sales.task.completed`` (→ audit, SALES-41)."""
     from modules.sales.deal_loss import lock_mutation
-    from modules.sales.task_create_command import _current_task_installation_scope, write_deal_task_plan
+    from modules.sales.task_create_command import (
+        _current_task_installation_scope,
+        write_deal_task_plan,
+    )
     from modules.sales.task_plan import plan_assignee, read_task_plans, write_task_plan
 
     # Keep organization → deal → task ordering shared by the stage transition.
@@ -5558,7 +5581,10 @@ async def update_task(
 
 async def _prepare_board_deal_intake(session, core, user, requested, document, *, source_id=None):
     from core.services.crm_work_intake import active_intake_employee, deal_intake_sources
-    from modules.sales.catalog_price_access import CatalogPriceAuthorizationError, _current_sales_identity
+    from modules.sales.catalog_price_access import (
+        CatalogPriceAuthorizationError,
+        _current_sales_identity,
+    )
 
     if not (await deal_intake_sources(session)).direct:
         raise HTTPException(503, "Создание сделки из доски юрлица временно недоступно")

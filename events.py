@@ -387,7 +387,11 @@ async def on_lead_converted(payload: dict, ctx) -> None:
         check_replay(existing)
         return
 
-    from modules.sales.stages import DEFAULT_FUNNEL, INCOMING_DEAL_STAGE, require_incoming_deal_stage
+    from modules.sales.stages import (
+        DEFAULT_FUNNEL,
+        INCOMING_DEAL_STAGE,
+        require_incoming_deal_stage,
+    )
 
     funnel = payload.get("funnel") or DEFAULT_FUNNEL
     await require_incoming_deal_stage(ctx.session, funnel)

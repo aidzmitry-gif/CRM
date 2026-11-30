@@ -18,8 +18,8 @@ from core.runtime.core import Core
 from core.runtime.deps import get_core, get_session
 from core.services.auth import CurrentUser, get_current_user
 from modules.accounting.models import Organization
-from modules.sales import crm_config_templates as templates
 from modules.sales import crm_board_columns, crm_stage_rules
+from modules.sales import crm_config_templates as templates
 from modules.sales.crm_config_access import (
     CRMConfigAccessError,
     CRMConfigAppointment,
