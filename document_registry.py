@@ -11,6 +11,7 @@ from sqlalchemy.orm import aliased
 
 from config.access import is_super
 from core.domain.document_source import DocumentSourceRevision as Source
+from core.domain.document_source import source_is_current_in_namespace
 from core.domain.models import CatalogSourceIdentity, Counterparty, CounterpartyAlias, Sku, SyncLink
 from core.runtime.deps import get_core, get_session
 from core.services.auth import require_permission
@@ -73,6 +74,7 @@ def source_query(guid, user):
         Source.source_scope == 'BOUND_ORGANIZATION',
         Source.organization_sha256 == hashlib.sha256(guid.encode()).hexdigest(),
         Source.entity.not_in(ACCOUNTING_OPERATIONS),
+        source_is_current_in_namespace(Source),
         ~exists(select(later.id).where(later.namespace == Source.namespace,
                                       later.entity == Source.entity,
                                       later.source_guid == Source.source_guid,
