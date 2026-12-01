@@ -314,3 +314,31 @@ def capture_erp_invoice(doc, prepared, actor, *, logo_data_url=None):
     doc.content_sha256 = digest(original_html)
     doc.issued_at = datetime.now(timezone.utc).replace(tzinfo=None)
     doc.issued_by = actor
+
+
+def contract_invoice_reference(contract: DealDocument) -> tuple[int, int] | None:
+    """Read the immutable invoice pair, including the older invoice_basis key."""
+    snapshot = contract.snapshot_json
+    if not isinstance(snapshot, dict):
+        raise ValueError("Invalid contract snapshot")
+    pair = None
+    for key in ("invoice_reference", "invoice_basis"):
+        if key not in snapshot:
+            continue
+        value = snapshot[key]
+        if not isinstance(value, dict):
+            raise ValueError("Invalid contract invoice reference")
+        document_id, version = value.get("document_id"), value.get("version")
+        if type(document_id) is not int or type(version) is not int or min(document_id, version) < 1:
+            raise ValueError("Invalid contract invoice reference")
+        if pair is not None and pair != (document_id, version):
+            raise ValueError("Conflicting contract invoice references")
+        pair = (document_id, version)
+    return pair
+
+
+def require_exact_service_package(invoice, contract):
+    pair = contract_invoice_reference(contract)
+    if (pair != (invoice.id, invoice.version) or invoice.amount != contract.amount
+            or contract.snapshot_json.get("currency") != invoice.snapshot_json["currency"]):
+        raise ValueError("Foreign service package does not bind the issued invoice amount and currency")
