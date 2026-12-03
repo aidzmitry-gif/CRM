@@ -922,11 +922,16 @@ class DealTaskPlan(Base):
 
 
 class DealTaskCrmLink(Base):
-    """A source task's ordered CRM bindings; manual historical links may be null."""
+    """A source task's ordered CRM bindings, including resolved ERP leads."""
 
     __tablename__ = "deal_task_crm_link"
     __table_args__ = (
         UniqueConstraint("task_id", "ordinal", name="uq_deal_task_crm_link_task_ordinal"),
+        CheckConstraint(
+            "lead_id IS NULL OR (entity_type IS NOT NULL AND entity_type = 'L' AND deal_id IS NULL)",
+            name="lead_target",
+        ),
+        Index("ix_sales_deal_task_crm_link_lead_id", "lead_id"),
         {"schema": "sales"},
     )
 
@@ -940,6 +945,7 @@ class DealTaskCrmLink(Base):
     entity_type: Mapped[str | None] = mapped_column(String(32))
     source_id: Mapped[str | None] = mapped_column(String(64))
     deal_id: Mapped[int | None] = mapped_column(ForeignKey("sales.deal.id"))
+    lead_id: Mapped[int | None] = mapped_column(ForeignKey("leads.lead.id"))
 
 
 class DealMeetingStep(Base):
