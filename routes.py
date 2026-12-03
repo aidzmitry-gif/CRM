@@ -1661,6 +1661,16 @@ async def _unverified_observation_deadlines(session, selected, organization_id):
     )))
 
 
+def _observation_deal_ids(observations):
+    ids = set(observations["current_unknown"])
+    for stage in observations["current"]:
+        ids.update(row["deal_id"] for row in stage["deals"])
+    for transition in observations["transitions"]:
+        for group in ("completed", "observing", "excluded"):
+            ids.update(row["deal_id"] for row in transition[group])
+    return ids
+
+
 @router.get("/pipeline/stage-observations")
 async def pipeline_stage_observations(
     response: Response,
@@ -1700,31 +1710,27 @@ async def pipeline_stage_observations(
         raise HTTPException(409, str(exc)) from exc
     threshold = settings.rules.minimum_sample if settings.rules.minimum_sample is not None else minimum_sample
     visible = scope_deals(select(Deal).where(organization_scope, Deal.created_at < cutoff), access)
-    owner_scope = visible.with_only_columns(Deal.owner_id).where(
-        Deal.funnel == funnel, Deal.owner_id.is_not(None),
-    ).distinct()
-    if owner_id is not None:
-        visible = visible.where(Deal.owner_id == owner_id)
-    deals = (await session.scalars(visible.order_by(Deal.id))).all()
+    selected = visible if owner_id is None else visible.where(Deal.owner_id == owner_id)
+    deals = (await session.scalars(selected.order_by(Deal.id))).all()
     deferred_tasks = {}
     unverified_due_ids = set()
     if as_of == today:
         regular_stages = {stage["id"] for stage in stages if stage["kind"] == "normal"}
         if regular_stages:
             unverified_due_ids = await _unverified_observation_deadlines(
-                session, visible.where(Deal.funnel == funnel, Deal.stage.in_(regular_stages)), identity.organization_id,
+                session, selected.where(Deal.funnel == funnel, Deal.stage.in_(regular_stages)), identity.organization_id,
             )
         deferred_stages = {stage["id"] for stage in stages if stage["kind"] == "cond_lost"}
         deferred_ids = [deal.id for deal in deals if deal.funnel == funnel and deal.stage in deferred_stages]
         if deferred_ids:
-            deferred_scope = visible.where(Deal.funnel == funnel, Deal.stage.in_(deferred_stages))
+            deferred_scope = selected.where(Deal.funnel == funnel, Deal.stage.in_(deferred_stages))
             deferred_tasks = {
                 row.id: DeferredTask(row.task_id, row.assignee_id, row.stage, row.due_at)
                 for row in await _deferred_contact_rows(session, deferred_ids, deferred_scope)
                 if row.task_id is not None and row.due_at is not None
             }
-    events_by_deal = await _stage_histories(session, visible, before=cutoff)
-    reversals_by_deal = await _stage_reversals(session, visible)
+    events_by_deal = await _stage_histories(session, selected, before=cutoff)
+    reversals_by_deal = await _stage_reversals(session, selected)
     window = int(window_days)
     observations = observe(stages, deals, events_by_deal, funnel=funnel, start=date_from, end=date_to,
                            as_of=as_of, today=today, window_days=window, stage_days=settings.rules.stage_days,
@@ -1739,14 +1745,34 @@ async def pipeline_stage_observations(
             start=date_from, end=date_to, as_of=as_of, today=today, window_days=window,
             minimum_sample=threshold, reversals_by_deal=reversals_by_deal,
         )
-    referenced_ids = set(observations["current_unknown"])
-    for stage in observations["current"]:
-        referenced_ids.update(row["deal_id"] for row in stage["deals"])
-    for transition in observations["transitions"]:
-        for group in ("completed", "observing", "excluded"):
-            referenced_ids.update(row["deal_id"] for row in transition[group])
+    referenced_ids = _observation_deal_ids(observations)
     referenced_deals = [deal for deal in deals if deal.id in referenced_ids]
-    owner_ids = set(await session.scalars(owner_scope))
+    if as_of == today:
+        owner_scope = visible.with_only_columns(Deal.owner_id).where(
+            Deal.funnel == funnel, Deal.owner_id.is_not(None),
+        ).distinct()
+        owner_ids = set(await session.scalars(owner_scope))
+    else:
+        owner_ids = {deal.owner_id for deal in referenced_deals if deal.owner_id is not None}
+        if owner_id is not None:
+            # Build the same choices with or without the owner filter. Only read
+            # other deals that can contribute to the selected historical funnel.
+            stage_codes = [stage["id"] for stage in stages]
+            has_funnel_history = select(DealStageEvent.id).where(
+                DealStageEvent.deal_id == Deal.id,
+                DealStageEvent.changed_at < cutoff,
+                or_(DealStageEvent.from_stage.in_(stage_codes), DealStageEvent.to_stage.in_(stage_codes)),
+            ).correlate(Deal).exists()
+            other_scope = visible.where(Deal.owner_id != owner_id, or_(Deal.funnel == funnel, has_funnel_history))
+            other_deals = (await session.scalars(other_scope)).all()
+            if other_deals:
+                other_observations = observe(
+                    stages, other_deals, await _stage_histories(session, other_scope, before=cutoff),
+                    funnel=funnel, start=date_from, end=date_to, as_of=as_of, today=today, window_days=window,
+                    reversals_by_deal=await _stage_reversals(session, other_scope),
+                )
+                other_ids = _observation_deal_ids(other_observations)
+                owner_ids.update(deal.owner_id for deal in other_deals if deal.id in other_ids)
     labels = await crm_clients.manager_labels(session, owner_ids | {deal.owner_id for deal in referenced_deals})
     can_write_steps = as_of == today and has_permission(core, user, "sales.deal.write")
     working_stages = {stage["id"] for stage in stages if stage["kind"] == "normal"}
