@@ -323,6 +323,7 @@ from modules.sales.schemas import (
     InvoicePreviewV2In,
     JournalRowOut,
     KpiOut,
+    LeadTaskOut,
     LoseRequest,
     LossReasonOut,
     MarginForecastOut,
@@ -515,6 +516,13 @@ def _parse_ddmmyyyy(value: str | None) -> date | None:
         return None
 
 
+_OPEN_TASK_STATUSES = ("open", "in_progress", "awaiting_control", "postponed")
+
+
+def _task_overdue(status: str, due_at: datetime | None) -> bool:
+    return status in _OPEN_TASK_STATUSES and due_at is not None and _task_naive_utc(due_at) < _utcnow()
+
+
 def _task_out(
     task: DealTask,
     links: list[DealTaskCrmLink] | None = None,
@@ -527,10 +535,6 @@ def _task_out(
         link for link in all_links
         if visible_deal_ids is None or link.deal_id in visible_deal_ids
     ]
-    overdue = (
-        task.status in {"open", "in_progress", "awaiting_control", "postponed"}
-        and task.due_at is not None and _task_naive_utc(task.due_at) < _utcnow()
-    )
     return TaskOut(
         id=task.id,
         deal_id=(task.deal_id if visible_deal_ids is None or task.deal_id in visible_deal_ids else None),
@@ -545,7 +549,7 @@ def _task_out(
         status=task.status,
         result=task.result,
         plan=plan,
-        overdue=overdue,
+        overdue=_task_overdue(task.status, task.due_at),
         imported=task.source_ref is not None,
         crm_links=[TaskCrmLinkOut.model_validate({
             "ordinal": link.ordinal,
@@ -5350,6 +5354,30 @@ async def download_deal_timeline_comment_attachment(
         raise
 
 
+@router.get("/leads/{lead_id}/tasks", response_model=list[LeadTaskOut])
+async def list_lead_tasks(
+    lead_id: int,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+    _: CurrentUser = Depends(require_permission("leads.lead.read")),
+    access: DealAccess = Depends(get_deal_access),
+) -> list[LeadTaskOut]:
+    """List the tasks bound to a visible lead without exposing other CRM bindings."""
+    from modules.leads.access import scope_leads, visible_lead
+    from modules.leads.models import Lead
+
+    response.headers["Cache-Control"] = "private, no-store"
+    await visible_lead(session, lead_id, access)
+    in_scope = scope_leads(select(Lead.id).where(Lead.id == lead_id), access).exists()
+    linked_tasks = select(DealTaskCrmLink.task_id).where(DealTaskCrmLink.lead_id == lead_id)
+    tasks = await session.execute(
+        select(DealTask.id, DealTask.title, DealTask.kind, DealTask.due_at, DealTask.status)
+        .where(in_scope, DealTask.id.in_(linked_tasks))
+        .order_by(DealTask.status.in_(_OPEN_TASK_STATUSES).desc(), DealTask.due_at.asc().nulls_last(), DealTask.id)
+    )
+    return [LeadTaskOut(**task, overdue=_task_overdue(task["status"], task["due_at"])) for task in tasks.mappings()]
+
+
 @router.get("/deals/{deal_id}/tasks", response_model=list[TaskListOut])
 async def list_tasks(
     deal_id: int,
@@ -5366,7 +5394,7 @@ async def list_tasks(
         DealTask.deal_id == deal_id,
         DealTask.id.in_(select(DealTaskCrmLink.task_id).where(DealTaskCrmLink.deal_id == deal_id)),
     )).order_by(
-        DealTask.status.in_({"open", "in_progress", "awaiting_control", "postponed"}).desc(),
+        DealTask.status.in_(_OPEN_TASK_STATUSES).desc(),
         DealTask.due_at, DealTask.id,
     )
     from core.services.crm_work_intake import deal_intake_sources

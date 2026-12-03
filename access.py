@@ -241,6 +241,7 @@ _OWN_ROUTE_NAMES = frozenset(
         "deal_timeline_comments",
         "list_deal_timeline_comment_attachments",
         "download_deal_timeline_comment_attachment",
+        "list_lead_tasks",
         "list_tasks",
         "list_all_tasks",
         "create_task",

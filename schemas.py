@@ -2521,6 +2521,15 @@ class TaskCrmLinkOut(BaseModel):
     deal_id: int | None = None
 
 
+class LeadTaskOut(BaseModel):
+    id: int
+    title: str
+    kind: str
+    due_at: datetime.datetime | None
+    status: str
+    overdue: bool
+
+
 class TaskOut(BaseModel):
     """Задача по сделке (``overdue`` — вычисляемый флаг просрочки)."""
 
