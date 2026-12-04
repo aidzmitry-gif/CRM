@@ -1080,6 +1080,11 @@ class CrmContactOut(ContactOut):
     crm_client_id: int
 
 
+class DealCrmContactOut(CrmContactOut):
+    deal_position: int
+    deal_is_primary: bool
+
+
 class ContactCreate(BaseModel):
     """Добавить контакт контрагенту сделки."""
 

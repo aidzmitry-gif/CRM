@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.access import is_super
 from core.db.errors import TRANSACTION_RETRY_DETAIL, is_retryable_transaction_error
+from core.domain.bitrix_card_contact import BitrixCardContactLink
 from core.domain.installation import (
     CrmDirectDealIntake,
     CrmRepeatOrderSource,
@@ -254,6 +255,7 @@ from modules.sales.schemas import (
     DealCatalogPriceCurrencyPatchV2,
     DealCatalogPriceCurrencyPatchV2Out,
     DealCreate,
+    DealCrmContactOut,
     DealDetailOut,
     DealDocumentListOut,
     DealEditResult,
@@ -7984,7 +7986,10 @@ async def list_crm_contacts(
                      for row in rows], "total": total}
 
 
-@router.get("/deals/{deal_id}/contacts", response_model=list[CrmContactOut | ContactOut])
+@router.get(
+    "/deals/{deal_id}/contacts",
+    response_model=list[DealCrmContactOut | CrmContactOut | ContactOut],
+)
 async def list_contacts(
     deal_id: int,
     session: AsyncSession = Depends(get_session),
@@ -7998,7 +8003,24 @@ async def list_contacts(
             raise HTTPException(status_code=404, detail="Сделка не найдена")
         return []
     if deal.crm_client_id is not None:
-        return await crm_contacts.contact_list(session, deal.crm_client_id, access)
+        contacts = await crm_contacts.contact_list(session, deal.crm_client_id, access)
+        if not contacts:
+            return contacts
+        links = (await session.execute(scope_deals(
+            select(BitrixCardContactLink.crm_contact_id, BitrixCardContactLink.position, BitrixCardContactLink.is_primary)
+            .join(Deal, Deal.id == BitrixCardContactLink.deal_id)
+            .where(
+                Deal.id == deal.id,
+                Deal.crm_client_id == deal.crm_client_id,
+                BitrixCardContactLink.crm_contact_id.in_([contact["id"] for contact in contacts]),
+            ),
+            access,
+        ))).all()
+        assignments = {
+            contact_id: {"deal_position": position, "deal_is_primary": is_primary}
+            for contact_id, position, is_primary in links
+        }
+        return [{**contact, **assignments.get(contact["id"], {})} for contact in contacts]
     cp = await _counterparty_for_deal(session, deal)
     if cp is None:
         return []
